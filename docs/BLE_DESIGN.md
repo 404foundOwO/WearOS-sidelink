@@ -169,18 +169,30 @@ The watch cache is bounded three ways. An entry is removed when **any** rule hit
 
 ## 8. Watch service lifecycle (the risky part)
 
-Today `WearMirrorService` is started only from `MainActivity` with plain `startService`, and nothing starts it after a reboot. With BLE that must change, because a frozen or dead service means no advertising and a phone that cannot connect.
+A frozen or dead watch service means no listening and no advertising, so a phone can only time out. The service must be a real foreground service (type `connectedDevice`) at all times.
 
-1. **Start as a real foreground service** (`startForegroundService`) whenever the UI opens (this is allowed because the app is on top). Type `connectedDevice` (already declared).
-2. **Boot:** add a `BOOT_COMPLETED` receiver that starts the service. `connectedDevice` is not one of the foreground types restricted at boot, but **verify on the watch**.
-3. **Restarts:** `START_STICKY` stays. **Unverified:** whether a sticky restart can call `startForeground` from the background on Wear OS 6. Test by killing the process and watching.
-4. **Companion device association (investigate):** Android's Companion Device Manager lets a paired companion app start foreground services from the background and be woken when the device is in range (`REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND`, `CompanionDeviceService`). This is the proper tool for this problem, but it needs a one-time association flow and I have not tried it on these devices.
-5. **User-visible escape hatch:** the existing "keep-alive" notification stays (minimum importance), so the user can see the service is alive.
-6. **Advertising power:** `ADVERTISE_MODE_BALANCED` (~250 ms) while no phone is connected, **not** `LOW_LATENCY` as in the probe. Restart advertising when the connection drops. Stop advertising while connected.
+**Implemented 2026-11-22**
+- `ServiceStarter.start()` is the only way the service is started. It uses `startForegroundService` (the activity used a plain `startService` before).
+- `BootReceiver` starts it on `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` (`RECEIVE_BOOT_COMPLETED` permission added). Both are exempt from the background foreground-service ban.
+- If the service cannot promote itself to foreground it now **stops** instead of lingering as a background service that Wear OS freezes while looking alive.
+- `START_STICKY` stays. The keep-alive notification stays (minimum importance).
 
-**Rec:** items 1–3, 5, 6 now; investigate 4 only if 3 turns out to be unreliable.
+**Verified on the Watch6 (Wear OS 6)**
 
----
+| Scenario | Result |
+|---|---|
+| Activity opens | Service becomes foreground (`PROC_STATE_TOP`). |
+| App reinstalled / updated, screen off, app never opened | Service starts by itself as foreground (`code: PACKAGE_REPLACED`), process not frozen. |
+| One crash (`am crash`), screen off, app in background | Android restarts the service in the background, it promotes itself to foreground, process not frozen. |
+| **Second crash a couple of minutes later** | **Android delayed the restart by ~30 minutes** (`crashCount=2`, `nextRestartTime=+29m`). Until then nothing listens. |
+| `BOOT_COMPLETED` | Implemented but **not verified**: `adb` cannot send that protected broadcast. Needs a real reboot (then check without opening the app). |
+
+**Open problem: crash backoff.** Repeated crashes (not ordinary low-memory kills) push the sticky restart out to about 30 minutes. A safety net would be a periodic check that restarts a dead service, but a start from a background job is denied on Wear OS 6 unless an exemption applies (exact alarm, or a Companion Device Manager association with `REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND`). Not built; the cheapest defence is not to crash. Also worth surfacing on the phone: if a direct connect keeps timing out, tell the user to open the watch app.
+
+**Still to do for BLE**
+- `ADVERTISE_MODE_BALANCED` (not `LOW_LATENCY`) while no phone is connected; stop advertising while connected; restart advertising when the link drops.
+- Host the GATT server inside this same service, not a second one.
+- Companion Device Manager association: investigate only if the crash backoff proves to matter in practice.
 
 ## 9. Security
 
@@ -232,5 +244,5 @@ The notification stream is private content, and a GATT server advertising a know
 | D4 | Icons | **Decided to do first, with cache expiry** (30 days / 2 MB / 200 entries, least recently used first). Rec details: content-hash cache; show notification first, icon follows; 96 px lossy WebP, <= 6 KB. |
 | D5 | Version skew | **Decided to do first:** `hello` version check; inline icons when the peer lacks `asset_cache`. |
 | D6 | Security | Rec: encrypted characteristics + bonded-device check from day one. Open. |
-| D7 | Service lifecycle | Rec: `startForegroundService` from UI + boot receiver; CDM only if needed. Open. |
+| D7 | Service lifecycle | **Done:** `startForegroundService` + boot/update receiver + stop-if-not-foreground. Boot needs a real reboot to verify; crash backoff is a known gap; CDM only if needed. |
 | D8 | Build order | **Decided:** `hello` and icon cache over RFCOMM first, then the BLE transports. |

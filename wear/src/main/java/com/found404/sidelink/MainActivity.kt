@@ -47,7 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.wear.compose.material.*
 import androidx.wear.ambient.AmbientLifecycleObserver
-import com.found404.sidelink.service.WearMirrorService
+import com.found404.sidelink.service.ServiceStarter
 import com.found404.sidelink.shared.CommunicationConstants
 import com.found404.sidelink.ui.WearViewModel
 import com.found404.sidelink.ui.MediaUiModel
@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions(missingPermissions.toTypedArray(), 1)
         }
 
-        startService(Intent(this, WearMirrorService::class.java))
+        ServiceStarter.start(this, "activity opened")
 
         setContent { 
             MaterialTheme {

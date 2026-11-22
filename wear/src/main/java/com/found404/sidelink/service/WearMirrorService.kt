@@ -66,7 +66,13 @@ class WearMirrorService : Service() {
         Log.d(TAG, "Service onCreate")
         try {
             createNotificationChannel()
-            startForegroundServiceSafe()
+            if (!startForegroundServiceSafe()) {
+                // A service that cannot be foreground gets frozen by Wear OS and looks alive while
+                // doing nothing. Better to stop; boot, app update or the next launch starts it again.
+                Log.e(TAG, "Not allowed to run in the foreground, stopping")
+                stopSelf()
+                return
+            }
             commManager.startServer()
             registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
@@ -88,16 +94,18 @@ class WearMirrorService : Service() {
         }
     }
 
-    private fun startForegroundServiceSafe() {
-        try {
+    private fun startForegroundServiceSafe(): Boolean {
+        return try {
             val notification = createNotification("Service active", "Waiting for phone · Keep-alive")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Foreground failed", e)
+            false
         }
     }
 
