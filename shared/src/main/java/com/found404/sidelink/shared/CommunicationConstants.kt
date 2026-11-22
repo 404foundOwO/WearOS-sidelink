@@ -59,4 +59,9 @@ object CommunicationConstants {
     const val KEY_PROGRESS_INDETERMINATE = "progressIndeterminate"
     const val KEY_PROGRESS_SEQ = "progressSeq"
     const val TYPE_OPEN_ON_PHONE = "open_on_phone"
+
+    // Version / capability negotiation (protocol v2+)
+    const val TYPE_HELLO = "hello"
+    const val KEY_PROTO = "proto"
+    const val KEY_FEATURES = "features"
 }

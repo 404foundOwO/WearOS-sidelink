@@ -2,10 +2,6 @@ package com.found404.sidelink.communication
 
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothServerSocket
-import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -20,6 +16,10 @@ import androidx.wear.ongoing.Status
 import com.found404.sidelink.data.model.NotificationData
 import com.found404.sidelink.data.repository.WearMirrorRepository
 import com.found404.sidelink.shared.CommunicationConstants
+import com.found404.sidelink.shared.PeerInfo
+import com.found404.sidelink.shared.Protocol
+import com.found404.sidelink.shared.Transport
+import com.found404.sidelink.shared.TransportState
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +36,6 @@ import javax.inject.Singleton
 
 private const val TAG = "SidelinkWearBT"
 private const val NOTIFICATION_ID_MEDIA = 999
-private const val READ_TIMEOUT_MS = 120_000L // 2× default keep-alive window
 
 enum class ConnectionStatus {
     DISCONNECTED,
@@ -49,28 +48,31 @@ class BluetoothCommunicationManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: WearMirrorRepository
 ) {
-    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-    private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
+    // Link handling (RFCOMM today) lives in the transport; this class is the protocol layer.
+    private val transport: Transport = RfcommServerTransport(context)
 
-    // Use a dedicated scope that survives service restarts (singleton lives as long as process)
+    // Dedicated scope that survives service restarts (singleton lives as long as process)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile private var serverJob: Job? = null
-    @Volatile private var watchdogJob: Job? = null
-    @Volatile private var serverSocket: BluetoothServerSocket? = null
-    @Volatile private var clientSocket: BluetoothSocket? = null
-    @Volatile private var writer: PrintWriter? = null
-    @Volatile private var reader: BufferedReader? = null
+    val connectionStatus: StateFlow<ConnectionStatus> = transport.state
+        .map { it.toConnectionStatus() }
+        .stateIn(scope, SharingStarted.Eagerly, transport.state.value.toConnectionStatus())
 
-    private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
-    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
-
-    val connectionState: StateFlow<Boolean> = _connectionStatus
-        .map { it == ConnectionStatus.CONNECTED }
+    val connectionState: StateFlow<Boolean> = transport.state
+        .map { it == TransportState.CONNECTED }
         .stateIn(scope, SharingStarted.Eagerly, false)
 
-    private val _lastError = MutableStateFlow<String?>(null)
-    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+    val lastError: StateFlow<String?> = transport.lastError
+
+    /** What the phone said in its `hello`, or null if not connected / it is an old (v1) phone. */
+    private val _peerInfo = MutableStateFlow<PeerInfo?>(null)
+    val peerInfo: StateFlow<PeerInfo?> = _peerInfo.asStateFlow()
+
+    private fun TransportState.toConnectionStatus() = when (this) {
+        TransportState.DISCONNECTED -> ConnectionStatus.DISCONNECTED
+        TransportState.CONNECTING -> ConnectionStatus.WAITING
+        TransportState.CONNECTED -> ConnectionStatus.CONNECTED
+    }
 
     private val _volumePercentage = MutableStateFlow<Int?>(null)
     val volumePercentage: StateFlow<Int?> = _volumePercentage.asStateFlow()
@@ -91,6 +93,18 @@ class BluetoothCommunicationManager @Inject constructor(
 
     init {
         INSTANCE = this
+        transport.onMessage = { line -> scope.launch { handleIncomingData(line) } }
+        // Say hello whenever the link comes up; forget the peer when it goes down.
+        scope.launch {
+            var wasConnected = false
+            transport.state.collect { st ->
+                val connected = st == TransportState.CONNECTED
+                if (connected != wasConnected) {
+                    wasConnected = connected
+                    if (connected) transport.send(Protocol.hello()) else _peerInfo.value = null
+                }
+            }
+        }
         createNotificationChannel()
     }
 
@@ -119,160 +133,15 @@ class BluetoothCommunicationManager @Inject constructor(
         }
     }
 
-    // ── Server lifecycle ──────────────────────────────────────────────────────
+    // ── Link lifecycle ────────────────────────────────────────────────────────
 
-    /**
-     * Safe to call multiple times — always cancels any previous server job
-     * and starts fresh. This fixes the "needs multiple restarts" bug where
-     * the singleton's serverJob was still running (or stuck) from a previous
-     * service instance.
-     */
-    fun startServer() {
-        Log.d(TAG, "SERVER: startServer — cancelling any previous job")
-        serverJob?.cancel()
-        closeServerSocket()
-        closeClientSocket()
-
-        serverJob = scope.launch {
-            acceptLoop()
-        }
-    }
+    /** Safe to call repeatedly; restarts listening from scratch. */
+    fun startServer() = transport.start()
 
     fun stop() {
-        Log.d(TAG, "SERVER: stop()")
-        serverJob?.cancel()
-        serverJob = null
-        closeServerSocket()
-        closeClientSocket()
+        transport.stop()
         mediaSession?.release()
         mediaSession = null
-    }
-
-    // ── Accept loop ───────────────────────────────────────────────────────────
-
-    private suspend fun acceptLoop() = coroutineScope {
-        while (isActive) {
-            if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-                _connectionStatus.value = ConnectionStatus.DISCONNECTED
-                _lastError.value = "Bluetooth disabled"
-                delay(5000)
-                continue
-            }
-
-            try {
-                if (serverSocket == null) {
-                    openServerSocket()
-                }
-
-                if (serverSocket == null) {
-                    Log.e(TAG, "SERVER: Could not open server socket, retrying in 3s")
-                    delay(3000)
-                    continue
-                }
-
-                _connectionStatus.value = ConnectionStatus.WAITING
-                Log.d(TAG, "SERVER: waiting for accept()...")
-                
-                val socket = withContext(Dispatchers.IO) {
-                    serverSocket?.accept()
-                }
-
-                if (socket != null) {
-                    Log.d(TAG, "SERVER: connection accepted from ${socket.remoteDevice?.address}")
-                    serveClient(socket) // Strictly sequential handling
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                Log.e(TAG, "SERVER: loop error: ${e.message}")
-                closeServerSocket()
-                _connectionStatus.value = ConnectionStatus.DISCONNECTED
-                delay(2000)
-            }
-        }
-    }
-
-    private fun openServerSocket() {
-        try {
-            // Priority: Insecure RFCOMM on Channel 1 (Most compatible with Galaxy Watch & Wear OS)
-            val m = bluetoothAdapter!!.javaClass.getMethod("listenUsingRfcommOn", Int::class.java)
-            serverSocket = m.invoke(bluetoothAdapter, 1) as BluetoothServerSocket
-            Log.d(TAG, "SERVER: socket opened via reflection (ch 1)")
-        } catch (e: Exception) {
-            Log.w(TAG, "SERVER: reflection failed, trying insecure UUID")
-            try {
-                serverSocket = bluetoothAdapter!!.listenUsingInsecureRfcommWithServiceRecord(
-                    CommunicationConstants.DEFAULT_BLUETOOTH_NAME,
-                    CommunicationConstants.UUID_NOTIF_MIRROR
-                )
-                Log.d(TAG, "SERVER: socket opened via insecure UUID")
-            } catch (e2: Exception) {
-                Log.e(TAG, "SERVER: all socket open methods failed: ${e2.message}")
-            }
-        }
-    }
-
-    // ── Client session ────────────────────────────────────────────────────────
-
-    private suspend fun serveClient(socket: BluetoothSocket) {
-        clientSocket = socket
-        try {
-            writer = PrintWriter(BufferedWriter(OutputStreamWriter(socket.outputStream)), true)
-            reader = BufferedReader(InputStreamReader(socket.inputStream))
-
-            _connectionStatus.value = ConnectionStatus.CONNECTED
-            _lastError.value = null
-            Log.d(TAG, "SERVER: client session started")
-
-            sendPong() // Immediate handshake response
-            startWatchdog()
-
-            withContext(Dispatchers.IO) {
-                while (isActive && _connectionStatus.value == ConnectionStatus.CONNECTED) {
-                    val line = reader?.readLine() ?: break
-                    resetWatchdog()
-                    if (line.isNotBlank()) {
-                        scope.launch { handleIncomingData(line) }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.d(TAG, "SERVER: session error: ${e.message}")
-        } finally {
-            Log.d(TAG, "SERVER: cleaning up session")
-            _connectionStatus.value = ConnectionStatus.DISCONNECTED
-            closeClientSocket()
-        }
-    }
-
-    private fun startWatchdog() {
-        watchdogJob?.cancel()
-        watchdogJob = scope.launch {
-            while (isActive && _connectionStatus.value == ConnectionStatus.CONNECTED) {
-                delay(READ_TIMEOUT_MS)
-                Log.w(TAG, "SERVER: Watchdog timeout - no data from phone. Closing.")
-                closeClientSocket()
-            }
-        }
-    }
-
-    private fun resetWatchdog() {
-        startWatchdog()
-    }
-
-    // ── Socket close helpers ──────────────────────────────────────────────────
-
-    private fun closeServerSocket() {
-        try { serverSocket?.close() } catch (_: Exception) {}
-        serverSocket = null
-    }
-
-    private fun closeClientSocket() {
-        _connectionStatus.value = ConnectionStatus.DISCONNECTED
-        watchdogJob?.cancel()
-        try { clientSocket?.close() } catch (_: Exception) {}
-        clientSocket = null
-        writer = null
-        reader = null
     }
 
     // ── Incoming message handling ─────────────────────────────────────────────
@@ -287,7 +156,11 @@ class BluetoothCommunicationManager @Inject constructor(
             val type = json.optString(CommunicationConstants.KEY_TYPE)
 
             when (type) {
-                CommunicationConstants.TYPE_PING -> sendPong()
+                CommunicationConstants.TYPE_HELLO -> {
+                    val info = Protocol.parseHello(json)
+                    _peerInfo.value = info
+                    Log.i(TAG, "SERVER: phone hello proto=${info.proto} features=${info.features}")
+                }
 
                 CommunicationConstants.TYPE_NOTIFICATION -> {
                     val notifId = json.getString(CommunicationConstants.KEY_ID)
@@ -470,21 +343,8 @@ class BluetoothCommunicationManager @Inject constructor(
         put(CommunicationConstants.KEY_DATA, id)
     }.toString())
 
-    private fun sendPong() = send(JSONObject().apply {
-        put(CommunicationConstants.KEY_TYPE, CommunicationConstants.TYPE_PONG)
-    }.toString())
+    private fun send(data: String) = transport.send(data)
 
-    private fun send(data: String) {
-        val w = writer ?: return
-        scope.launch(Dispatchers.IO) {
-            try {
-                synchronized(w) { w.println(data) }
-            } catch (e: Exception) {
-                Log.e(TAG, "SERVER: send failed: ${e.message}")
-                closeClientSocket()
-            }
-        }
-    }
 
     // ── Notification helpers ──────────────────────────────────────────────────
 
