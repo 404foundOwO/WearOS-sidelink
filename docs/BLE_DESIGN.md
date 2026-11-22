@@ -145,7 +145,7 @@ The watch cache is bounded three ways. An entry is removed when **any** rule hit
 
 - **Eviction order:** oldest last-used first (least recently used), after the age rule has dropped anything expired.
 - **When it runs:** on service start and after each new entry is stored. No background timer, so it costs no battery.
-- **Pinned entries:** an icon referenced by a notification that is still stored (the Room table) is never evicted, otherwise a notification still on screen would lose its icon.
+- **No pinning needed:** an icon already on screen is held by the posted notification itself, and the watch's Room table does not use icons for display, so evicting a cache file never changes what the user sees.
 - **Corrupt entries:** if a cached file fails to decode, delete it and treat it as a miss.
 - **Manual reset:** a "clear icon cache" action (and a `clear` on app data) for when something looks wrong.
 
@@ -153,6 +153,13 @@ The watch cache is bounded three ways. An entry is removed when **any** rule hit
 - The phone keeps a small in-memory LRU (about 50 entries) of `hash -> encoded bytes`, so it can answer `asset_request` after the original notification is gone.
 - It does **not** try to track what the watch holds; the watch asks when it needs something, so a watch that evicted an entry just asks again.
 - If the phone no longer has a hash (process restarted, LRU evicted it), it answers `asset_data` with `missing: true`. The watch then shows the notification without an icon and **remembers the miss for 10 minutes** so it does not ask in a loop.
+
+**Implemented (Step B, 2026-11-22), icons only.** Media artwork still goes inline; it can move to the same cache later.
+- Updating a notification when its icon arrives uses `setOnlyAlertOnce(true)`, so chat notifications do not buzz twice.
+- If `hello` has not arrived yet when the first notification is sent, the phone falls back to the inline icon (safe, just heavier).
+- Verified on the Watch6 + nova 9 SE: first sight of an icon = one `asset_request` and a ~1.1-1.3 KB WebP; the same picture again = no request; posted watch notification has a 96x96 bitmap large icon; age, size and count expiry all behave.
+- Not verified: an old (v1) watch build talking to the new phone, i.e. the inline fallback with a real old APK.
+- A `clear()` exists on the cache but is not wired to any UI yet.
 
 **Cost:** a new sender pays one round trip (~0.2–0.3 s) plus ~0.1 s for ~4 KB; repeat senders and all app icons are free. Phone CPU is the same decode as today plus a hash; the PNG encode and base64 (the expensive parts) only run on a miss.
 
@@ -222,7 +229,7 @@ The notification stream is private content, and a GATT server advertising a know
 | D1 | Discovery | **Decided:** direct connect to the saved/bonded watch; **no scanning** at first. |
 | D2 | Reconnect | Rec: `autoConnect=true` in steady state; immediate direct connect on user tap; close GATT on any error. |
 | D3 | Watch listening | Rec: listen on RFCOMM **and** GATT (composite). Open. |
-| D4 | Icons | **Decided to do first, with cache expiry** (30 days / 2 MB / 200 entries, LRU, pinned while a stored notification uses it). Rec details: content-hash cache; show notification first, icon follows; 96 px lossy WebP, <= 6 KB. |
+| D4 | Icons | **Decided to do first, with cache expiry** (30 days / 2 MB / 200 entries, least recently used first). Rec details: content-hash cache; show notification first, icon follows; 96 px lossy WebP, <= 6 KB. |
 | D5 | Version skew | **Decided to do first:** `hello` version check; inline icons when the peer lacks `asset_cache`. |
 | D6 | Security | Rec: encrypted characteristics + bonded-device check from day one. Open. |
 | D7 | Service lifecycle | Rec: `startForegroundService` from UI + boot receiver; CDM only if needed. Open. |

@@ -13,6 +13,8 @@ data class NotificationData(
     val icon: Bitmap?,
     val timestamp: Long = System.currentTimeMillis(),
     val iconBase64: String? = null,
+    /** Content hash of the icon in the local IconCache (asset_cache feature). */
+    val iconHash: String? = null,
     val hasReply: Boolean = false,
     val progressMax: Int = 0,
     val progressCurrent: Int = 0,

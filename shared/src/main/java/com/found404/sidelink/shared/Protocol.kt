@@ -20,10 +20,14 @@ object Protocol {
     /** Bump when messages change in a way old peers cannot ignore. */
     const val VERSION = 2
 
-    /** Features this build supports. Step B adds FEATURE_ASSET_CACHE here once it is implemented. */
-    val FEATURES: Set<String> = emptySet()
-
     const val FEATURE_ASSET_CACHE = "asset_cache"
+
+    /** Features this build supports. */
+    val FEATURES: Set<String> = setOf(FEATURE_ASSET_CACHE)
+
+    /** Asset hashes are 16 lowercase hex chars. Validate before using one as a file name. */
+    fun isValidAssetHash(h: String): Boolean =
+        h.length == 16 && h.all { it in '0'..'9' || it in 'a'..'f' }
 
     fun hello(features: Set<String> = FEATURES): String = JSONObject().apply {
         put(CommunicationConstants.KEY_TYPE, CommunicationConstants.TYPE_HELLO)

@@ -64,4 +64,13 @@ object CommunicationConstants {
     const val TYPE_HELLO = "hello"
     const val KEY_PROTO = "proto"
     const val KEY_FEATURES = "features"
+
+    // Asset cache (feature "asset_cache"): notifications carry a small hash instead of the image
+    const val KEY_ICON_HASH = "iconHash"
+    const val TYPE_ASSET_REQUEST = "asset_request"
+    const val TYPE_ASSET_DATA = "asset_data"
+    const val KEY_HASH = "hash"
+    const val KEY_KIND = "kind"
+    const val KEY_MISSING = "missing"
+    const val KIND_ICON = "icon"
 }

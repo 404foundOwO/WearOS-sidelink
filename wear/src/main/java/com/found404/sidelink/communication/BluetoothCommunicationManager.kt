@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.wear.ongoing.OngoingActivity
 import androidx.wear.ongoing.Status
+import com.found404.sidelink.data.cache.IconCache
 import com.found404.sidelink.data.model.NotificationData
 import com.found404.sidelink.data.repository.WearMirrorRepository
 import com.found404.sidelink.shared.CommunicationConstants
@@ -36,6 +37,7 @@ import javax.inject.Singleton
 
 private const val TAG = "SidelinkWearBT"
 private const val NOTIFICATION_ID_MEDIA = 999
+private const val ASSET_REQUEST_TIMEOUT_MS = 15_000L
 
 enum class ConnectionStatus {
     DISCONNECTED,
@@ -53,6 +55,14 @@ class BluetoothCommunicationManager @Inject constructor(
 
     // Dedicated scope that survives service restarts (singleton lives as long as process)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val iconCache = IconCache(context)
+
+    /** A notification posted without its icon, waiting for the phone to send it. */
+    private class PendingIcon(val data: NotificationData, val actions: List<Pair<Int, String>>)
+    private val pendingIcons = HashMap<String, MutableList<PendingIcon>>()
+    /** Hashes we have asked the phone for and not heard back about yet. */
+    private val requestedHashes: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
 
     val connectionStatus: StateFlow<ConnectionStatus> = transport.state
         .map { it.toConnectionStatus() }
@@ -106,6 +116,7 @@ class BluetoothCommunicationManager @Inject constructor(
             }
         }
         createNotificationChannel()
+        scope.launch { iconCache.trim() }
     }
 
     fun getSessionToken(): MediaSessionCompat.Token? {
@@ -162,6 +173,8 @@ class BluetoothCommunicationManager @Inject constructor(
                     Log.i(TAG, "SERVER: phone hello proto=${info.proto} features=${info.features}")
                 }
 
+                CommunicationConstants.TYPE_ASSET_DATA -> handleAssetData(json)
+
                 CommunicationConstants.TYPE_NOTIFICATION -> {
                     val notifId = json.getString(CommunicationConstants.KEY_ID)
 
@@ -204,6 +217,8 @@ class BluetoothCommunicationManager @Inject constructor(
                         icon        = null,
                         timestamp   = json.getLong(CommunicationConstants.KEY_TIMESTAMP),
                         iconBase64  = json.optString(CommunicationConstants.KEY_ICON),
+                        iconHash    = json.optString(CommunicationConstants.KEY_ICON_HASH)
+                            .takeIf { Protocol.isValidAssetHash(it) },
                         hasReply    = json.optBoolean(CommunicationConstants.KEY_HAS_REPLY, false),
                         progressMax = json.optInt(CommunicationConstants.KEY_PROGRESS_MAX, 0),
                         progressCurrent = json.optInt(CommunicationConstants.KEY_PROGRESS_CURRENT, 0),
@@ -356,7 +371,52 @@ class BluetoothCommunicationManager @Inject constructor(
             .createNotificationChannel(channel)
     }
 
-    private fun showNativeNotification(data: NotificationData, messages: List<Triple<String, String, Long>>? = null, actions: List<Pair<Int, String>> = emptyList()) {
+    /** The phone answered an asset_request (or said it no longer has it). */
+    private suspend fun handleAssetData(json: JSONObject) {
+        val hash = json.optString(CommunicationConstants.KEY_HASH)
+        if (!Protocol.isValidAssetHash(hash)) return
+        val stored = if (json.optBoolean(CommunicationConstants.KEY_MISSING, false)) {
+            iconCache.markMissing(hash)
+            false
+        } else {
+            val bytes = try {
+                android.util.Base64.decode(json.optString(CommunicationConstants.KEY_DATA), android.util.Base64.DEFAULT)
+            } catch (_: Exception) { ByteArray(0) }
+            iconCache.put(hash, bytes)
+        }
+        requestedHashes.remove(hash)
+        val waiting = synchronized(pendingIcons) { pendingIcons.remove(hash) } ?: return
+        if (!stored) return // those notifications simply stay without an icon
+        withContext(Dispatchers.Main) {
+            // quiet = true: updating the icon must not buzz the watch a second time
+            waiting.forEach { showNativeNotification(it.data, messagingStyleHistory[it.data.id], it.actions, quiet = true) }
+        }
+    }
+
+    /** Ask the phone for an icon we do not have. One request per hash, with a timeout. */
+    private fun requestIcon(data: NotificationData, actions: List<Pair<Int, String>>) {
+        val hash = data.iconHash ?: return
+        if (iconCache.isMissing(hash)) return
+        val firstWaiter = synchronized(pendingIcons) {
+            val list = pendingIcons.getOrPut(hash) { mutableListOf() }
+            list.removeAll { it.data.id == data.id }
+            list.add(PendingIcon(data, actions))
+            list.size == 1 && pendingIcons.containsKey(hash) && !requestedHashes.contains(hash)
+        }
+        if (!firstWaiter) return
+        requestedHashes.add(hash)
+        send(JSONObject().apply {
+            put(CommunicationConstants.KEY_TYPE, CommunicationConstants.TYPE_ASSET_REQUEST)
+            put(CommunicationConstants.KEY_KIND, CommunicationConstants.KIND_ICON)
+            put(CommunicationConstants.KEY_HASH, hash)
+        }.toString())
+        scope.launch {
+            delay(ASSET_REQUEST_TIMEOUT_MS)
+            synchronized(pendingIcons) { pendingIcons.remove(hash) }
+            requestedHashes.remove(hash)
+        }
+    }
+    private fun showNativeNotification(data: NotificationData, messages: List<Triple<String, String, Long>>? = null, actions: List<Pair<Int, String>> = emptyList(), quiet: Boolean = false) {
         try {
             val nm = NotificationManagerCompat.from(context)
 
@@ -384,19 +444,25 @@ class BluetoothCommunicationManager @Inject constructor(
             )
 
             scope.launch {
-                val iconBitmap = data.iconBase64?.takeIf { it.isNotEmpty() }?.let { b64 ->
-                    runCatching {
+                val iconBitmap = when {
+                    // Old phone: the image came inline
+                    !data.iconBase64.isNullOrEmpty() -> runCatching {
                         withContext(Dispatchers.Default) {
-                            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                            val bytes = android.util.Base64.decode(data.iconBase64, android.util.Base64.DEFAULT)
                             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         }
                     }.getOrNull()
+                    // New phone: look the hash up locally; on a miss show the notification now, icon follows
+                    data.iconHash != null -> withContext(Dispatchers.IO) { iconCache.get(data.iconHash) }
+                        .also { if (it == null && !quiet) requestIcon(data, actions) }
+                    else -> null
                 }
                 withContext(Dispatchers.Main) {
                     val builder = NotificationCompat.Builder(context, "mirrored_notifs")
                         .setSmallIcon(android.R.drawable.stat_notify_chat)
                         .setLargeIcon(iconBitmap)
                         .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                        .setOnlyAlertOnce(quiet)
                         .setAutoCancel(true)
                         .setDeleteIntent(dismissPendingIntent)
                         .apply { if (data.hasReply) addAction(replyAction) }

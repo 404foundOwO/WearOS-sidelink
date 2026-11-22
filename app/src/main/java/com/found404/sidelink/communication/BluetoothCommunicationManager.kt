@@ -36,6 +36,8 @@ class BluetoothCommunicationManager private constructor(private val context: Con
     @Volatile private var started = false
     @Volatile private var includeNotificationIcons = true
 
+    private val iconStore = IconStore()
+
     private val _watchBatteryLevel = MutableStateFlow<Int?>(null)
     val watchBatteryLevel: StateFlow<Int?> = _watchBatteryLevel.asStateFlow()
 
@@ -179,6 +181,10 @@ class BluetoothCommunicationManager private constructor(private val context: Con
                             _peerInfo.value = info
                             Log.i(TAG, "CLIENT: watch hello proto=${info.proto} features=${info.features}")
                         }
+                        CommunicationConstants.TYPE_ASSET_REQUEST -> {
+                            val hash = json.optString(CommunicationConstants.KEY_HASH)
+                            scope.launch(Dispatchers.Default) { answerAssetRequest(hash) }
+                        }
                         CommunicationConstants.TYPE_NOTIF_ACK -> {
                             val id = json.optString(CommunicationConstants.KEY_DATA)
                             synchronized(unacknowledgedNotifications) {
@@ -209,6 +215,25 @@ class BluetoothCommunicationManager private constructor(private val context: Con
                 Log.e(TAG, "CLIENT: parse error: ${e.message}")
             }
         }
+    }
+
+    /** The watch missed an icon in its cache: send the small WebP, or say we no longer have it. */
+    private fun answerAssetRequest(hash: String) {
+        if (!Protocol.isValidAssetHash(hash)) return
+        val bitmap = iconStore.get(hash)
+        val json = JSONObject().apply {
+            put(CommunicationConstants.KEY_TYPE, CommunicationConstants.TYPE_ASSET_DATA)
+            put(CommunicationConstants.KEY_KIND, CommunicationConstants.KIND_ICON)
+            put(CommunicationConstants.KEY_HASH, hash)
+            if (bitmap == null) {
+                put(CommunicationConstants.KEY_MISSING, true)
+            } else {
+                val bytes = IconAssets.encodeWebp(bitmap)
+                put(CommunicationConstants.KEY_DATA, android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+            }
+        }
+        Log.d(TAG, "CLIENT: asset $hash -> ${if (bitmap == null) "missing" else "sent"}")
+        send(json.toString())
     }
 
     fun sendNotification(notification: NotificationData) = scope.launch {
@@ -258,8 +283,7 @@ class BluetoothCommunicationManager private constructor(private val context: Con
                         progressPendingFlush.remove(notification.id)
                     }
                 }
-                val iconBase64 = if (includeNotificationIcons) notification.icon?.toBase64Png() else null
-                sendNotificationPayload(notification, iconBase64)
+                sendNotificationPayload(notification)
             } catch (e: Exception) {
                 Log.e(TAG, "CLIENT: notify sync failed", e)
             }
@@ -267,7 +291,19 @@ class BluetoothCommunicationManager private constructor(private val context: Con
     }
 
     private suspend fun sendNotificationPayload(notification: NotificationData, iconBase64: String? = null) {
-        val icon = iconBase64 ?: if (includeNotificationIcons) notification.icon?.toBase64Png() else null
+        // With asset_cache the icon travels as a small hash and the watch asks for the image only on a
+        // miss. Without it (old watch, or hello not received yet) fall back to the inline PNG.
+        val useAssetCache = _peerInfo.value?.supports(Protocol.FEATURE_ASSET_CACHE) == true
+        var iconHash: String? = null
+        val sourceIcon = notification.icon
+        val icon: String? = when {
+            !includeNotificationIcons || sourceIcon == null -> null
+            useAssetCache -> {
+                iconHash = withContext(Dispatchers.Default) { iconStore.register(sourceIcon) }
+                null
+            }
+            else -> iconBase64 ?: sourceIcon.toBase64Png()
+        }
         val seq = if (notification.progressIndeterminate || notification.progressMax > 0) {
             synchronized(progressSequence) {
                 val next = System.currentTimeMillis()
@@ -285,6 +321,7 @@ class BluetoothCommunicationManager private constructor(private val context: Con
                     put(CommunicationConstants.KEY_HAS_REPLY, notification.hasReply)
                     notification.appName?.let { put(CommunicationConstants.KEY_APP_NAME, it) }
                     icon?.let { put(CommunicationConstants.KEY_ICON, it) }
+                    iconHash?.let { put(CommunicationConstants.KEY_ICON_HASH, it) }
                     if (notification.messages.isNotEmpty()) {
                         val arr = org.json.JSONArray()
                         notification.messages.forEach { msg ->
