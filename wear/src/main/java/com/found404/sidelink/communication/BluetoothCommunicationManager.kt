@@ -50,8 +50,12 @@ class BluetoothCommunicationManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: WearMirrorRepository
 ) {
-    // Link handling (RFCOMM today) lives in the transport; this class is the protocol layer.
-    private val transport: Transport = RfcommServerTransport(context)
+    // Link handling lives in the transports; this class is the protocol layer. The watch listens on
+    // RFCOMM and BLE at once, so the phone's setting alone decides which one is used.
+    private val transport: Transport = CompositeServerTransport(
+        RfcommServerTransport(context),
+        BleServerTransport(context)
+    )
 
     // Dedicated scope that survives service restarts (singleton lives as long as process)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -171,6 +175,9 @@ class BluetoothCommunicationManager @Inject constructor(
                     val info = Protocol.parseHello(json)
                     _peerInfo.value = info
                     Log.i(TAG, "SERVER: phone hello proto=${info.proto} features=${info.features}")
+                    // Answer every phone hello. The watch's own state can stay "connected" while the phone
+                    // moves between transports (RFCOMM <-> BLE), so a state change is not a reliable cue.
+                    send(Protocol.hello())
                 }
 
                 CommunicationConstants.TYPE_ASSET_DATA -> handleAssetData(json)

@@ -79,6 +79,7 @@ fun SidelinkApp(viewModel: MainViewModel = viewModel()) {
     val autoReconnectEnabled by viewModel.autoReconnectEnabled.collectAsStateWithLifecycle()
     val reconnectionTimeout by viewModel.reconnectionTimeout.collectAsStateWithLifecycle()
     val connectHfpEnabled by viewModel.connectHfpEnabled.collectAsStateWithLifecycle()
+    val useBleEnabled by viewModel.useBleEnabled.collectAsStateWithLifecycle()
     val watchBatteryLevel by viewModel.watchBatteryLevel.collectAsStateWithLifecycle()
 
     val navController = rememberNavController()
@@ -196,6 +197,7 @@ fun SidelinkApp(viewModel: MainViewModel = viewModel()) {
                     keepAliveIntervalSec = keepAliveIntervalSec,
                     autoReconnectEnabled = autoReconnectEnabled,
                     connectHfpEnabled = connectHfpEnabled,
+                    useBleEnabled = useBleEnabled,
                     reconnectionTimeout = reconnectionTimeout,
                     onToggleBlacklist = { viewModel.togglePackageBlacklist(it) },
                     onOpenBT = { viewModel.openBluetoothSettings(context) },
@@ -211,6 +213,7 @@ fun SidelinkApp(viewModel: MainViewModel = viewModel()) {
                     onKeepAliveChange = { viewModel.setKeepAliveIntervalSec(it) },
                     onAutoReconnectChange = { viewModel.setAutoReconnectEnabled(it) },
                     onConnectHfpChange = { viewModel.setConnectHfpEnabled(it) },
+                    onUseBleChange = { viewModel.setUseBleEnabled(it) },
                     onReconnectionTimeoutChange = { viewModel.setReconnectionTimeout(it) }
                 )
             }
@@ -402,6 +405,7 @@ fun SettingsScreen(
     keepAliveIntervalSec: Int,
     autoReconnectEnabled: Boolean,
     connectHfpEnabled: Boolean,
+    useBleEnabled: Boolean,
     reconnectionTimeout: Long,
     onToggleBlacklist: (String) -> Unit,
     onOpenBT: () -> Unit,
@@ -417,6 +421,7 @@ fun SettingsScreen(
     onKeepAliveChange: (Int) -> Unit = {},
     onAutoReconnectChange: (Boolean) -> Unit = {},
     onConnectHfpChange: (Boolean) -> Unit = {},
+    onUseBleChange: (Boolean) -> Unit = {},
     onReconnectionTimeoutChange: (Long) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -613,6 +618,15 @@ fun SettingsScreen(
                 subtitle = "Keep trying to reconnect, don't think it gives up",
                 checked = autoReconnectEnabled,
                 onCheckedChange = onAutoReconnectChange
+            )
+        }
+
+        item {
+            SettingsToggleRow(
+                title = "Bluetooth LE (experimental)",
+                subtitle = "Use the lighter Bluetooth LE link instead of the classic socket. The watch app must be updated too; switching reconnects.",
+                checked = useBleEnabled,
+                onCheckedChange = onUseBleChange
             )
         }
 

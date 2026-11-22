@@ -30,7 +30,7 @@ enum class ConnectionStatus {
  */
 class BluetoothCommunicationManager private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val transport = RfcommClientTransport(context)
+    private val transport = SwitchingClientTransport(RfcommClientTransport(context), BleClientTransport(context))
 
     private var observeJob: Job? = null
     @Volatile private var started = false
@@ -117,6 +117,8 @@ class BluetoothCommunicationManager private constructor(private val context: Con
         }
         observeJob?.cancel()
         observeJob = scope.launch {
+            // Choose the transport before connecting, so we never briefly connect on the wrong one.
+            transport.select(settingsRepository.useBleEnabled.first())
             settingsRepository.targetDeviceAddress.collectLatest { address ->
                 if (address == null) {
                     transport.stop()
@@ -124,6 +126,10 @@ class BluetoothCommunicationManager private constructor(private val context: Con
                     transport.connectTo(address)
                 }
             }
+        }
+        scope.launch {
+            // Later changes of the setting switch the live connection
+            settingsRepository.useBleEnabled.drop(1).collect { transport.select(it) }
         }
         scope.launch {
             settingsRepository.autoReconnectEnabled.collect { transport.autoReconnectEnabled = it }

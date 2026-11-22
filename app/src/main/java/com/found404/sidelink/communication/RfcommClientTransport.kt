@@ -12,7 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
 import com.found404.sidelink.shared.CommunicationConstants
-import com.found404.sidelink.shared.Transport
+import com.found404.sidelink.shared.ClientTransport
 import com.found404.sidelink.shared.TransportState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +33,7 @@ import java.io.PrintWriter
  *
  * Owns everything socket-related, including the optional HFP "show as connected" hack.
  */
-class RfcommClientTransport(private val context: Context) : Transport {
+class RfcommClientTransport(private val context: Context) : ClientTransport {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -110,18 +110,18 @@ class RfcommClientTransport(private val context: Context) : Transport {
     // ── RFCOMM-specific API ───────────────────────────────────────────────────
 
     /** Point the transport at a watch and connect right away. */
-    fun connectTo(address: String) {
+    override fun connectTo(address: String) {
         scheduleConnection(address, immediate = true)
     }
 
     /** User tapped Connect: bypass backoff and retry immediately. */
-    fun connectNow() {
+    override fun connectNow() {
         val address = lastAddress ?: return
         scheduleConnection(address, immediate = true)
     }
 
     /** Process shutdown only. The transport cannot be reused afterwards. */
-    fun release() {
+    override fun release() {
         stop()
         try {
             context.unregisterReceiver(bluetoothStateReceiver)

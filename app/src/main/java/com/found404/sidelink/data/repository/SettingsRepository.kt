@@ -26,6 +26,7 @@ class SettingsRepository(private val context: Context) {
     private val KEEP_ALIVE_INTERVAL_SEC = intPreferencesKey("keep_alive_interval_sec")
     private val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
     private val CONNECT_HFP = booleanPreferencesKey("connect_hfp")
+    private val USE_BLE = booleanPreferencesKey("use_ble")
 
     val reconnectionTimeout: Flow<Long> = context.dataStore.data
         .map { it[RECONNECTION_TIMEOUT] ?: 800L }
@@ -62,6 +63,10 @@ class SettingsRepository(private val context: Context) {
 
     val connectHfpEnabled: Flow<Boolean> = context.dataStore.data
         .map { it[CONNECT_HFP] ?: false }
+
+    /** Use Bluetooth LE (GATT) instead of the classic RFCOMM socket. Experimental. */
+    val useBleEnabled: Flow<Boolean> = context.dataStore.data
+        .map { it[USE_BLE] ?: false }
 
     suspend fun setBatteryOptPromptShown() {
         context.dataStore.edit { it[BATTERY_OPT_PROMPT_SHOWN] = true }
@@ -124,5 +129,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setConnectHfpEnabled(enabled: Boolean) {
         context.dataStore.edit { it[CONNECT_HFP] = enabled }
+    }
+
+    suspend fun setUseBleEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[USE_BLE] = enabled }
     }
 }

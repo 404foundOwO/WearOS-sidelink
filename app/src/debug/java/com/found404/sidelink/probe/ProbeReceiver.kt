@@ -10,6 +10,10 @@ import android.graphics.Paint
 import android.util.Log
 import com.found404.sidelink.communication.BluetoothCommunicationManager
 import com.found404.sidelink.data.model.NotificationData
+import com.found404.sidelink.data.repository.SettingsRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Debug-only entry point so the BLE probe can be driven from adb:
@@ -27,6 +31,13 @@ class ProbeReceiver : BroadcastReceiver() {
                     intent.getBooleanExtra("response", false)
                 )
             "com.found404.sidelink.probe.STOP" -> BleProbeClient.stop()
+            // Switch RFCOMM/BLE without the UI:  --ez ble true
+            "com.found404.sidelink.probe.TRANSPORT" -> {
+                val ble = intent.getBooleanExtra("ble", false)
+                val app = context.applicationContext
+                CoroutineScope(Dispatchers.IO).launch { SettingsRepository(app).setUseBleEnabled(ble) }
+                Log.i("BleProbe", "PHONE transport setting -> ${if (ble) "BLE" else "RFCOMM"}")
+            }
             // Inject a test notification with a generated 256 px icon (same seed = same picture).
             //   --ei seed 1 --es id n1 --es title "Hello"
             "com.found404.sidelink.probe.NOTIFY" -> {

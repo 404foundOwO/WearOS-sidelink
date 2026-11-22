@@ -18,6 +18,12 @@ object BleConstants {
 
     const val REQUESTED_MTU = 517
 
+    /**
+     * Require an encrypted (bonded) link to write RX or subscribe to TX. The notification stream is
+     * private, and a GATT server with a known service UUID can be reached by anyone nearby.
+     */
+    const val REQUIRE_ENCRYPTION = true
+
     /** ATT header overhead: payload per packet = MTU - 3. */
     const val ATT_OVERHEAD = 3
 

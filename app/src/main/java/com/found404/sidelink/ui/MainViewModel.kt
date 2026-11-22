@@ -73,6 +73,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val connectHfpEnabled: StateFlow<Boolean> = settingsRepository.connectHfpEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    val useBleEnabled: StateFlow<Boolean> = settingsRepository.useBleEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     val watchBatteryLevel = commManager.watchBatteryLevel
 
     private val _pairedDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
@@ -181,6 +184,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setConnectHfpEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setConnectHfpEnabled(enabled) }
+    }
+
+    fun setUseBleEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setUseBleEnabled(enabled) }
     }
 
     fun clearLogs() {

@@ -90,7 +90,9 @@ Already defined in `shared/BleConstants.kt`:
 - **Flow control:** one write (or notify) in flight; the next goes out from `onCharacteristicWrite` / `onNotificationSent`. Same as the probe.
 - **Ordering:** GATT preserves order within a connection. The watch should process incoming messages **serially** (one per connection, via a channel) instead of `scope.launch` per line, which can reorder today.
 - **Head-of-line blocking:** one stream means a big message delays small ones (a reply or dismiss stuck behind 100 KB of artwork for ~3 s). Mitigation: a **priority queue between whole messages** (control and text first, assets last) plus hard size caps on assets (section 7). No interleaving inside a message.
-- **Dropped from the protocol on BLE:** `ping`/`pong`, watchdog, handshake dance. The GATT supervision timeout detects dead links. (The RFCOMM transport keeps them internally; they never reach the manager.)
+- **Keep-alive stays on BLE (this reverses the original plan).** I first assumed the GATT supervision timeout would catch dead links and dropped ping/pong. It does not: it only notices radio loss. When the watch app crashes, Android keeps the Bluetooth link up, so the phone kept writing into the void and believed it was connected. The phone therefore pings (default every 45 s, the existing "keep-alive interval" setting) and ends the session if no pong arrives within 8 s; the loop then reconnects from scratch. Detection takes up to interval + 8 s.
+- **Watch-side stale-link guards** (cheap, kept, but not shown to be what fixed the crash case): a phone that connects but does not subscribe within 10 s is dropped, and so is one that writes without being subscribed. Both make the phone reconnect and set up afresh.
+- Still dropped on BLE: the connect handshake dance (the link is ready once the phone has subscribed).
 
 **Rec:** as above. No second characteristic pair unless head-of-line blocking is still a problem after the caps.
 
@@ -239,10 +241,43 @@ The notification stream is private content, and a GATT server advertising a know
 | # | Question | Status |
 |---|---|---|
 | D1 | Discovery | **Decided:** direct connect to the saved/bonded watch; **no scanning** at first. |
-| D2 | Reconnect | Rec: `autoConnect=true` in steady state; immediate direct connect on user tap; close GATT on any error. |
-| D3 | Watch listening | Rec: listen on RFCOMM **and** GATT (composite). Open. |
+| D2 | Reconnect | **Done:** direct connect first and on every manual connect; `autoConnect=true` after a working session drops; GATT object closed on every error; a generation counter guarantees a single connect loop. |
+| D3 | Watch listening | **Done:** `CompositeServerTransport` listens on RFCOMM and BLE; the phone setting picks one. |
 | D4 | Icons | **Decided to do first, with cache expiry** (30 days / 2 MB / 200 entries, least recently used first). Rec details: content-hash cache; show notification first, icon follows; 96 px lossy WebP, <= 6 KB. |
 | D5 | Version skew | **Decided to do first:** `hello` version check; inline icons when the peer lacks `asset_cache`. |
-| D6 | Security | Rec: encrypted characteristics + bonded-device check from day one. Open. |
+| D6 | Security | **Done:** RX and the TX subscription require encryption (`BleConstants.REQUIRE_ENCRYPTION`); the watch drops connections from non-bonded devices. Subscribing succeeded in ~1.5 s with encryption required, so no pairing prompt was involved (the existing bond is reused). Rejecting an unbonded device is implemented but untested. |
 | D7 | Service lifecycle | **Done:** `startForegroundService` + boot/update receiver + stop-if-not-foreground. Boot needs a real reboot to verify; crash backoff is a known gap; CDM only if needed. |
-| D8 | Build order | **Decided:** `hello` and icon cache over RFCOMM first, then the BLE transports. |
+| D8 | Build order | **Done:** `hello`, icon cache, service lifecycle, then the BLE transports. |
+
+---
+
+## 13. BLE transports: what was built and learned (2026-11-22)
+
+**Built**
+- Phone: `BleClientTransport` (direct connect, no scan), `SwitchingClientTransport` (RFCOMM or BLE from one setting), `ClientTransport` interface. Setting: *Bluetooth LE (experimental)* in the settings screen, off by default.
+- Watch: `BleServerTransport` (hosted in the foreground service), `CompositeServerTransport` (RFCOMM + BLE listening together).
+- Debug builds only: `adb ... probe.TRANSPORT --ez ble true|false` switches the phone's transport without the UI; `probe.NOTIFY` injects a test notification with a generated icon.
+
+**Verified on the Watch6 + nova 9 SE**
+- BLE connect: ~0.7 s to connect, link ready (MTU, discovery, subscribe) in ~1.5-2 s, `hello` exchanged right after.
+- Icon cache round trip over BLE; RFCOMM -> BLE -> RFCOMM -> BLE switching, each with a full icon round trip.
+- Watch app crash while connected over BLE: phone notices via the missing pong, reconnects by `autoConnect`, link ready again about 20-25 s after the crash.
+
+**Bugs found by testing (all fixed)**
+1. *Silent dead link* after a watch crash: needed the application keep-alive (section 5).
+2. *Heartbeat started before the state flipped to CONNECTED*, so it exited immediately and never pinged.
+3. *Several connect loops at once*: a retry delay cancelled by a new connect request was caught and the old loop carried on, fighting the new one over the GATT object. Fixed with a generation counter and by not swallowing cancellation. (The RFCOMM client has the same catch-and-continue pattern but is protected by a mutex; left unchanged.)
+4. *No `hello` after the phone switched transport*: the watch's combined state stayed "connected", so it never re-announced itself. The watch now answers every phone `hello`.
+
+**Testing notes worth remembering**
+- The phone's default log buffer is 256 KiB and drops lines; `adb shell logcat -G 16M` fixes that until reboot.
+- Avoid `(`, `)` and spaces in `adb shell am broadcast --es` values: the device shell mangles them and the broadcast silently never happens.
+- Samsung hides third-party logs on the watch, so watch behaviour is judged from the phone's log, the watch's cache directory, and `dumpsys`.
+
+**Not verified**
+- Phone Bluetooth switched off and on while on BLE. `adb` is not allowed to toggle Bluetooth on the phone (the call is rejected), so this must be done by hand from the quick settings. The receiver that reconnects on `STATE_ON` is implemented but untested for BLE.
+- A real watch reboot (boot receiver), see section 8.
+- Rejection of an unbonded central.
+- Battery impact of BLE versus RFCOMM over hours.
+- Throughput of the real transport under load (the probe measured 30-40 KB/s).
+- A real old (v1) watch build with the new phone.
