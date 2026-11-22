@@ -14,8 +14,8 @@ android {
         applicationId = "com.found404.sidelink"
         minSdk = 30
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
     }
 
