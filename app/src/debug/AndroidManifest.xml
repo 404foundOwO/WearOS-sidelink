@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug builds only: BLE scanning on Android 11 needs location. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+    <application>
+        <!-- Debug builds only: lets adb drive the BLE probe. -->
+        <receiver
+            android:name="com.found404.sidelink.probe.ProbeReceiver"
+            android:exported="true" />
+    </application>
+</manifest>
